@@ -11,14 +11,21 @@
   const SVG_NS   = 'http://www.w3.org/2000/svg';
   const MIN_SCALE = 0.12;
   const MAX_SCALE = 8;
-  const STORE_KEY = 'cs2-tactics-board::current';
-  const STORE_LIST = 'cs2-tactics-board::saved';
+  /** 浏览器端会话缓存：仅本地服务在线期间有效，关闭服务即清除 */
+  const CACHE_PREFIX = 'cs2-tactics-board::';
+  const CACHE_INSTANCE_KEY = CACHE_PREFIX + 'instance';
+  const STORE_KEY = CACHE_PREFIX + 'current';
+  const HEARTBEAT_MS = 1600;
   const PLACE_TOOLS = ['player', 'smoke', 'flash', 'he', 'fire', 'decoy', 'c4'];
   const UTIL_ICONS = ['smoke', 'flash', 'he', 'fire', 'c4'];
   /** 道具/炸弹图标在 1024 逻辑坐标下的可调尺寸范围 */
   const MIN_ICON_SIZE = 16;
   const MAX_ICON_SIZE = 420;
   const SCALE_STEP = 1.15;
+  /** 默认绘图颜色：红色 */
+  const DEFAULT_DRAW_COLOR = '#E04B4B';
+  /** 队伍显示名 */
+  const TEAM_LABEL = { ct: 'CT', t: 'T' };
 
   /* ---------------------------------------------------------
    * 状态
@@ -27,7 +34,7 @@
     mapId: DEFAULT_MAP,
     view: { x: 0, y: 0, scale: 1 },
     tool: 'move',
-    color: '#E3D085',
+    color: DEFAULT_DRAW_COLOR,
     width: 3,
     entities: [],
     drawings: [],
@@ -93,6 +100,9 @@
   function applyView() {
     const v = state.view;
     board.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.scale})`;
+    board.dataset.zoom = String(v.scale);
+    // 所有队员 / 道具图标都是 .board 的后代节点，会随 board 的 scale 一起放大缩小，
+    // 因此滚轮缩放、+/− 按钮与重置视图都会让图标按当前缩放比例自动调整屏幕尺寸。
     document.getElementById('hudZoom').textContent = Math.round(v.scale * 100) + '%';
   }
 
@@ -139,6 +149,7 @@
    * ------------------------------------------------------- */
   function snapshot() {
     return {
+      version: 2,
       mapId: state.mapId,
       entities: state.entities.map(e => Object.assign({}, e)),
       drawings: state.drawings.map(d => Object.assign({}, d)),
@@ -147,13 +158,14 @@
   }
 
   function applySnapshot(snap) {
-    if (snap.mapId !== state.mapId) {
-      state.mapId = snap.mapId;
-      loadMapImage(snap.mapId);
+    const mapId = snap.mapId || state.mapId;
+    if (mapId !== state.mapId) {
+      state.mapId = mapId;
+      loadMapImage(mapId);
       syncMapUI();
     }
-    state.entities = snap.entities.map(e => Object.assign({}, e));
-    state.drawings = snap.drawings.map(d => Object.assign({}, d));
+    state.entities = (snap.entities || []).map(e => Object.assign({}, e));
+    state.drawings = (snap.drawings || []).map(d => Object.assign({}, d));
     state.selectedId = snap.selectedId || null;
     renderEntities();
     renderDrawings();
@@ -186,6 +198,20 @@
     persistLocal();
   }
 
+  /**
+   * 鼠标右键点击地图（非对象区域，包含雷达图和笔迹）撤回上一步。
+   * 右键点在队员/道具上仍打开对象菜单，不触发撤回。
+   */
+  function undoByRightClick() {
+    hideContextMenu();
+    if (state.hIndex <= 0) {
+      toast('没有可撤回的操作');
+      return;
+    }
+    undo();
+    toast('已撤回上一步');
+  }
+
   function updateHistoryButtons() {
     document.getElementById('btnUndo').disabled = state.hIndex <= 0;
     document.getElementById('btnRedo').disabled = state.hIndex >= state.history.length - 1;
@@ -208,16 +234,37 @@
     boardRadar.alt = map.name + ' 雷达图';
   }
 
-  function setMap(mapId, keepView) {
-    if (state.mapId === mapId) return;
+  /**
+   * 切换地图：清空当前地图上的全部对象、笔迹、选中/待放置状态和撤销历史，
+   * 然后加载新地图并从空白画布开始。切换地图本身不可撤销回上一张图的内容。
+   * @returns {boolean} 是否真的切换了地图
+   */
+  function switchMap(mapId) {
+    if (state.mapId === mapId) return false;
+    hideContextMenu();
+    dragState = null;
     state.mapId = mapId;
+    state.entities = [];
+    state.drawings = [];
+    state.selectedId = null;
+    state.pending = null;
+    state.tool = 'move';
+    state.history = [];
+    state.hIndex = -1;
     loadMapImage(mapId);
     syncMapUI();
-    if (!keepView) {
-      userZoomed = false;
-      fitView();
-    }
+    setTool('move');          // 清掉工具 / 道具按钮的高亮和待放置提示
+    renderEntities();
+    renderDrawings();
+    userZoomed = false;
+    fitView();
+    // 历史从「新地图的空白画布」重新开始，撤销不会把上一张图的内容带回来
+    state.history = [snapshot()];
+    state.hIndex = 0;
+    updateHistoryButtons();
     updateHud();
+    persistLocal();
+    return true;
   }
 
   /* ---------------------------------------------------------
@@ -248,15 +295,8 @@
       btn.append(img, span);
 
       btn.addEventListener('click', () => {
-        if (state.mapId === map.id) return;
-        state.mapId = map.id;
-        loadMapImage(map.id);
-        syncMapUI();
-        userZoomed = false;
-        fitView();
-        commit();
-        updateHud();
-        toast('已切换到 ' + map.name);
+        if (!switchMap(map.id)) return;
+        toast('已切换到 ' + map.name + '，已清空画面');
       });
 
       // ---- 拖动排序 ----
@@ -308,8 +348,6 @@
   }
 
   function syncMapUI() {
-    const map = getMap(state.mapId);
-    document.getElementById('mapCurrentName').textContent = map.name;
     document.querySelectorAll('#mapGrid .map-item').forEach(node => {
       node.classList.toggle('active', node.dataset.mapId === state.mapId);
     });
@@ -363,7 +401,8 @@
       });
       grid.appendChild(btn);
     });
-    grid.querySelector('.color-item').classList.add('active');
+    const active = grid.querySelector('.color-item[data-color="' + state.color + '"]');
+    if (active) active.classList.add('active');
   }
 
   function buildEntityGrids() {
@@ -372,15 +411,17 @@
     teamGrid.innerHTML = '';
     utilGrid.innerHTML = '';
 
+    // 队员：只有一个 CT 和一个 T；点击一次直接在当前地图的出生位添加一人
     TEAM_ITEMS.forEach(item => {
-      const btn = el('button', 'entity-item ' + item.team, {
+      const name = TEAM_LABEL[item.team];
+      const btn = el('button', 'entity-item team ' + item.team, {
         type: 'button',
-        title: item.label + ' ' + item.index
+        title: '添加 ' + name + ' 队员：在当前地图的 ' + name + ' 出生位添加（每队最多 ' + TEAM_LIMIT + ' 人）'
       });
       const mini = el('span', 'mini-player');
-      mini.textContent = item.team === 'ct' ? 'CT' : 'T';
+      mini.textContent = name;
       btn.appendChild(mini);
-      bindPalette(btn, { type: 'player', team: item.team, color: item.color, index: item.index });
+      bindTeamPalette(btn, item);
       teamGrid.appendChild(btn);
     });
 
@@ -393,11 +434,19 @@
     });
   }
 
+  /** 队员按钮：点击一次 → 直接在出生位添加；也支持拖到地图（仍然按出生位添加，不算手动落点） */
+  function bindTeamPalette(btn, item) {
+    btn.addEventListener('click', () => { addPlayerAtSpawn(item.team); });
+    btn.addEventListener('dragstart', (ev) => {
+      ev.dataTransfer.setData('text/plain', JSON.stringify({ type: 'player', team: item.team }));
+      ev.dataTransfer.effectAllowed = 'copy';
+    });
+  }
+
+  /** 道具按钮：点击进入待放置状态，再点地图落点；再次点击同一图标取消 */
   function bindPalette(btn, descriptor) {
     btn.addEventListener('click', () => {
-      const isSame = state.pending && state.pending.type === descriptor.type &&
-                     state.pending.index === descriptor.index &&
-                     state.pending.team === descriptor.team;
+      const isSame = state.pending && state.pending.type === descriptor.type;
       document.querySelectorAll('.entity-item').forEach(n => n.classList.remove('active'));
       if (isSame) {
         state.pending = null;
@@ -411,9 +460,7 @@
       renderEntities();
       btn.classList.add('active');
       viewport.className = 'viewport placeable';
-      const label = descriptor.type === 'player'
-        ? (descriptor.team === 'ct' ? 'CT' : 'T') + ' 队员 ' + descriptor.index
-        : (ICON_BY_TYPE[descriptor.type] || {}).label || descriptor.type;
+      const label = (ICON_BY_TYPE[descriptor.type] || {}).label || descriptor.type;
       setHint('点击地图放置：' + label + '（再次点击该图标可取消）');
       updateHud();
     });
@@ -426,9 +473,126 @@
   }
 
   /* ---------------------------------------------------------
+   * 队员：出生位添加、队形与人数上限
+   * ------------------------------------------------------- */
+  function countTeamPlayers(team) {
+    return state.entities.reduce((n, e) =>
+      n + (e.kind === 'player' && e.team === team ? 1 : 0), 0);
+  }
+
+  /** 取该队当前可用的最小编号（1..5），写进存档里的 index 字段 */
+  function nextPlayerIndex(team) {
+    const used = new Set(state.entities
+      .filter(e => e.kind === 'player' && e.team === team)
+      .map(e => e.index));
+    for (let i = 1; i <= TEAM_LIMIT; i++) {
+      if (!used.has(i)) return i;
+    }
+    return countTeamPlayers(team) + 1;
+  }
+
+  /** 取消待放置状态（例如刚点过道具还没落点时，又点了队员按钮） */
+  function clearPendingPlacement() {
+    if (!state.pending) return;
+    state.pending = null;
+    document.querySelectorAll('.entity-item').forEach(n => n.classList.remove('active'));
+    viewport.className = 'viewport' + (state.tool === 'move' ? '' : ' drawing');
+    setHint('');
+  }
+
+  /**
+   * 在雷达图的绿色出生框里排 5 人队形。
+   *  - 框够排 3 列时用 3 + 2 两排（上 3 下 2，下排与上排错开半个间距）；
+   *  - 框较窄排不下 3 列时（如炼狱小镇、荒漠迷城 T 出生位）用 2 + 2 + 1（两列三排）。
+   * 间距按图标直径和出生框宽高自动收紧，保证 5 个圆标全部落在出生框内且互不重叠。
+   */
+  function spawnSlotOffsets(w, h, d) {
+    const W = Math.max(0, w - d);   // 圆心可活动的横向范围
+    const H = Math.max(0, h - d);   // 圆心可活动的纵向范围
+    // 方案 A：3 + 2
+    const gap3 = Math.min(W / 2, d * 1.1);
+    if (gap3 >= d - 1e-6) {
+      const needDy = Math.sqrt(Math.max(0, d * d - (gap3 * gap3) / 4));
+      if (H + 1e-6 >= needDy) {
+        const dy = Math.min(H, Math.max(needDy, d * 1.05));
+        return [
+          [-gap3, -dy / 2], [0, -dy / 2], [gap3, -dy / 2],
+          [-gap3 / 2, dy / 2], [gap3 / 2, dy / 2]
+        ];
+      }
+    }
+    // 方案 B：2 + 2 + 1
+    const gapX = Math.min(W, Math.max(d, d * 1.08));
+    const gapY = Math.min(H / 2, d * 1.08);
+    if (W >= d - 1e-6 && H >= 2 * d - 1e-6) {
+      return [
+        [-gapX / 2, -gapY], [gapX / 2, -gapY],
+        [-gapX / 2, 0], [gapX / 2, 0],
+        [0, gapY]
+      ];
+    }
+    // 兜底：出生框比图标还小时，把 3 + 2 压缩进框内
+    const sx = Math.min(1, W / (2 * d || 1));
+    const sy = Math.min(1, H / (2 * d || 1));
+    return [
+      [-d * sx, -d * sy], [0, -d * sy], [d * sx, -d * sy],
+      [-d * sx / 2, d * sy], [d * sx / 2, d * sy]
+    ];
+  }
+
+  /**
+   * 计算当前地图某队第 index 个队员的站位：
+   * 以雷达图上的绿色出生框中心为基准（nudgeX / nudgeY 用于不规则框内微调），
+   * 按出生框宽高与当前图标尺寸排成 3 + 2 或 2 + 2 + 1 队形，
+   * 保证 5 人都在绿框内、互不重叠，且连点 5 次顺序稳定。
+   */
+  function spawnSlotPosition(mapId, team, index, size) {
+    const area = getSpawnArea(mapId, team);
+    const slot = clamp((index || 1) - 1, 0, TEAM_LIMIT - 1);
+    const w = area.w || BOARD_SIZE * 0.2;
+    const h = area.h || BOARD_SIZE * 0.2;
+    const offsets = spawnSlotOffsets(w, h, size);
+    const off = offsets[slot] || [0, 0];
+    return {
+      x: clamp(area.x + (area.nudgeX || 0) + off[0], 8, BOARD_SIZE - 8),
+      y: clamp(area.y + (area.nudgeY || 0) + off[1], 8, BOARD_SIZE - 8)
+    };
+  }
+
+  /**
+   * 点击 CT / T：直接在当前地图对应的出生位添加一名队员。
+   * 每队最多 TEAM_LIMIT（5）人；达到 5 人时提示「人员已满」，继续点击也不会再添加。
+   */
+  function addPlayerAtSpawn(team) {
+    const name = TEAM_LABEL[team] || String(team || '').toUpperCase();
+    const count = countTeamPlayers(team);
+    if (count >= TEAM_LIMIT) {
+      toast(name + ' 人员已满（每队最多 ' + TEAM_LIMIT + ' 人）');
+      return null;
+    }
+    const item = TEAM_ITEMS.find(t => t.team === team);
+    if (!item) return null;
+    clearPendingPlacement();
+    const index = nextPlayerIndex(team);
+    const size = getInitialIconSize(state.mapId, 'player');
+    const pos = spawnSlotPosition(state.mapId, team, index, size);
+    const e = createEntity({ type: 'player', team: item.team, color: item.color, index }, pos.x, pos.y);
+    state.entities.push(e);
+    state.selectedId = e.id;
+    renderEntities();
+    commit();
+    updateHud();
+    if (count + 1 >= TEAM_LIMIT) {
+      toast(name + ' 人员已满（' + TEAM_LIMIT + '/' + TEAM_LIMIT + '）');
+    }
+    return e;
+  }
+
+  /* ---------------------------------------------------------
    * 对象创建
    * ------------------------------------------------------- */
   function createEntity(descriptor, x, y) {
+    const mapId = state.mapId;
     if (descriptor.type === 'player') {
       return {
         id: uid('p'),
@@ -437,11 +601,10 @@
         color: descriptor.color,
         index: descriptor.index,
         x, y,
-        size: 46,
+        size: getInitialIconSize(mapId, 'player'),
         rot: 0
       };
     }
-    const icon = ICON_BY_TYPE[descriptor.type];
     return {
       id: uid('u'),
       kind: descriptor.type,
@@ -449,7 +612,7 @@
       color: null,
       index: null,
       x, y,
-      size: icon.size,
+      size: getInitialIconSize(mapId, descriptor.type),
       rot: 0
     };
   }
@@ -465,7 +628,7 @@
   }
 
   /* ---------------------------------------------------------
-   * 渲染：战术对象
+   * 渲染：队员与道具对象
    * ------------------------------------------------------- */
   function renderEntities() {
     layerEntity.innerHTML = '';
@@ -943,7 +1106,7 @@
     renderEntities();
     const entity = state.entities.find(e => e.id === entityId);
     const isUtil = !!entity && entity.kind !== 'player';
-    // 旋转与放大/缩小只对道具与炸弹有意义（队员是没有方向的圆标）
+    // 旋转与放大/缩小只对道具有意义（队员是没有方向的圆标）
     contextMenu.querySelectorAll('.util-only').forEach(n => { n.hidden = !isUtil; });
     contextMenu.hidden = false;
     const rect = contextMenu.getBoundingClientRect();
@@ -970,7 +1133,13 @@
       entity.size = clamp(entity.size / SCALE_STEP, MIN_ICON_SIZE, MAX_ICON_SIZE);
     }
     if (act === 'duplicate') {
+      // 复制队员同样受每队 5 人上限约束，避免绕过「人员已满」
+      if (entity.kind === 'player' && countTeamPlayers(entity.team) >= TEAM_LIMIT) {
+        toast((TEAM_LABEL[entity.team] || '队员') + ' 人员已满（每队最多 ' + TEAM_LIMIT + ' 人）');
+        return;
+      }
       const copy = Object.assign({}, entity, { id: uid(entity.kind === 'player' ? 'p' : 'u'), x: entity.x + 40, y: entity.y + 40 });
+      if (entity.kind === 'player') copy.index = nextPlayerIndex(entity.team);
       state.entities.push(copy);
       state.selectedId = copy.id;
     }
@@ -987,9 +1156,12 @@
 
   viewport.addEventListener('contextmenu', (ev) => {
     const target = ev.target.closest('.entity');
-    if (!target) { hideContextMenu(); return; }
     ev.preventDefault();
-    showContextMenu(ev, target.dataset.id);
+    if (target) {
+      showContextMenu(ev, target.dataset.id);
+    } else {
+      undoByRightClick();
+    }
   });
 
   /* ---------------------------------------------------------
@@ -1007,6 +1179,11 @@
     let descriptor = null;
     try { descriptor = JSON.parse(ev.dataTransfer.getData('text/plain')); } catch (e) { /* noop */ }
     if (!descriptor || !descriptor.type) return;
+    // 队员无论拖到哪里，都按「点击一次在出生位添加」的规则处理
+    if (descriptor.type === 'player') {
+      addPlayerAtSpawn(descriptor.team);
+      return;
+    }
     const pt = screenToBoard(ev.clientX, ev.clientY);
     addEntityAt(descriptor, pt.x, pt.y);
     state.pending = null;
@@ -1062,55 +1239,67 @@
       fitView();
     });
 
-    const helpModal = document.getElementById('helpModal');
-    document.getElementById('btnHelp').addEventListener('click', () => { helpModal.hidden = false; });
-    document.getElementById('btnHelpClose').addEventListener('click', () => { helpModal.hidden = true; });
-    helpModal.addEventListener('click', (ev) => { if (ev.target === helpModal) helpModal.hidden = true; });
-
-    document.getElementById('btnExportPng').addEventListener('click', exportPng);
-    document.getElementById('btnExportJson').addEventListener('click', exportJson);
-    document.getElementById('btnSaveLocal').addEventListener('click', saveAs);
-    document.getElementById('btnImport').addEventListener('click', () => {
-      document.getElementById('fileInput').click();
-    });
-    document.getElementById('fileInput').addEventListener('change', importFile);
-
     document.getElementById('widthRange').addEventListener('input', (ev) => {
       state.width = Number(ev.target.value);
       updateHud();
     });
   }
 
-  function nextAutoName() {
-    const list = loadSavedList();
-    return '战术 ' + (list.length + 1);
+  /* ---------------------------------------------------------
+   * 会话缓存与关闭服务时清除
+   * 有本地服务时，画布只暂存在 localStorage 的「当前会话缓存」里（刷新不丢）；
+   * 服务一旦关闭（收到服务端 shutdown 事件或心跳发现服务已不在），立即清空：
+   *   localStorage 中所有 cs2-tactics-board:: 键、sessionStorage、Cache Storage。
+   * 下次启动后若实例 ID 变了，也会先清除上次遗留的缓存，保证从空白画布开始。
+   * ------------------------------------------------------- */
+  let cacheEnabled = false;
+  let cacheInstance = null;
+  let cacheShutdownHandled = false;
+  let heartbeatTimer = null;
+  let persistTimer = null;
+  let eventSource = null;
+  window.__CS2_CACHE_ACTIVE__ = false;
+
+  function clearAppCache() {
+    try {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.indexOf(CACHE_PREFIX) === 0) keys.push(k);
+      }
+      keys.forEach((k) => localStorage.removeItem(k));
+    } catch (e) { /* 存储不可用时忽略 */ }
+    try { sessionStorage.clear(); } catch (e) { /* 忽略 */ }
+    try {
+      if (typeof caches !== 'undefined' && caches && typeof caches.keys === 'function') {
+        caches.keys().then((names) => Promise.all(names.map((n) => caches.delete(n)))).catch(() => {});
+      }
+    } catch (e) { /* 忽略 */ }
   }
 
-  /* ---------------------------------------------------------
-   * 本地存储
-   * ------------------------------------------------------- */
   function persistLocal() {
+    if (!cacheEnabled) return;
     try {
       const snap = snapshot();
       snap.view = { x: state.view.x, y: state.view.y, scale: state.view.scale };
       snap.tool = state.tool;
       snap.color = state.color;
       snap.width = state.width;
-      snap.name = nextAutoName();
       localStorage.setItem(STORE_KEY, JSON.stringify(snap));
     } catch (e) { /* 存储不可用时静默忽略 */ }
   }
 
   function loadLocal() {
+    if (!cacheEnabled) return false;
     try {
       const raw = localStorage.getItem(STORE_KEY);
       if (!raw) return false;
       const snap = JSON.parse(raw);
       state.mapId = snap.mapId || DEFAULT_MAP;
-      state.entities = snap.entities || [];
-      state.drawings = snap.drawings || [];
+      state.entities = (snap.entities || []).map(e => Object.assign({}, e));
+      state.drawings = (snap.drawings || []).map(d => Object.assign({}, d));
       state.tool = snap.tool || 'move';
-      state.color = snap.color || '#E3D085';
+      state.color = snap.color || DEFAULT_DRAW_COLOR;
       state.width = snap.width || 3;
       loadMapImage(state.mapId);
       if (snap.view) {
@@ -1121,390 +1310,86 @@
     } catch (e) { return false; }
   }
 
-  function loadSavedList() {
-    try { return JSON.parse(localStorage.getItem(STORE_LIST) || '[]'); }
-    catch (e) { return []; }
+  /** 本地服务已关闭：停止缓存、清空浏览器存储，并提示用户 */
+  function handleServerShutdown() {
+    if (cacheShutdownHandled) return;
+    cacheShutdownHandled = true;
+    cacheEnabled = false;
+    window.__CS2_CACHE_ACTIVE__ = false;
+    if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (persistTimer) { clearInterval(persistTimer); persistTimer = null; }
+    if (eventSource) { try { eventSource.close(); } catch (e) { /* 忽略 */ } eventSource = null; }
+    clearAppCache();
+    toast('本地服务已关闭，浏览器缓存已清除');
   }
 
-  function writeSavedList(list) {
-    try { localStorage.setItem(STORE_LIST, JSON.stringify(list)); } catch (e) { /* noop */ }
-  }
-
-  function saveAs() {
-    const name = window.prompt('保存当前战术，输入名称：', nextAutoName());
-    if (name === null) return;
-    const trimmed = name.trim() || nextAutoName();
-    const snap = snapshot();
-    snap.name = trimmed;
-    snap.savedAt = Date.now();
-    const list = loadSavedList();
-    const dup = list.findIndex(s => s.name === trimmed);
-    if (dup >= 0) list[dup] = snap; else list.push(snap);
-    writeSavedList(list);
-    persistLocal();
-    toast('已保存：' + trimmed);
-  }
-
-  /* ---------------------------------------------------------
-   * 导出存放位置
-   * 有本地服务时，导出文件由服务端直接写进项目文件夹：
-   *   导出图片\  ← PNG    导出战术\  ← JSON
-   * 没有服务时（file:// 直接打开）退回浏览器默认下载目录。
-   * ------------------------------------------------------- */
-  const EXPORT_DIRS = {
-    image: '导出图片',
-    tactic: '导出战术'
-  };
-
-  function exportFileName(ext) {
-    return 'cs2-tactics-' + state.mapId + '-' + stamp() + '.' + ext;
-  }
-
-  function updateSaveBadge(text, ok) {
-    const badge = document.getElementById('saveBadge');
-    if (!badge) return;
-    badge.textContent = text;
-    badge.classList.toggle('ok', !!ok);
-    badge.classList.toggle('warn', !ok);
+  /** 监听服务端关闭事件（SSE），并用实例心跳兜底（服务被直接结束进程时也能清除） */
+  function startServerWatch() {
+    if (!cacheEnabled) return;
+    if (typeof EventSource === 'function') {
+      try {
+        eventSource = new EventSource('/__events');
+        eventSource.addEventListener('shutdown', handleServerShutdown);
+        eventSource.onerror = () => { /* 断线由心跳兜底 */ };
+      } catch (e) { eventSource = null; }
+    }
+    let misses = 0;
+    heartbeatTimer = setInterval(async () => {
+      if (!cacheEnabled) return;
+      let ok = false;
+      try {
+        const res = await fetch('/__session', { cache: 'no-store' });
+        if (res.ok) {
+          const info = await res.json();
+          ok = !!info && info.instance === cacheInstance;
+        }
+      } catch (e) { ok = false; }
+      if (!cacheEnabled) return;
+      if (ok) { misses = 0; return; }
+      misses++;
+      if (misses >= 2) handleServerShutdown();
+    }, HEARTBEAT_MS);
   }
 
   /**
-   * 保存导出内容：优先写进项目文件夹，失败则退回浏览器下载
-   * @param {Blob} blob
-   * @param {string} kind  'image' | 'tactic'
-   * @param {string} name  文件名
-   * @returns {Promise<{where:'project'|'download', path?:string}>}
+   * 初始化会话：向本地服务要一个实例 ID。
+   * - 同一服务会话内刷新页面：实例 ID 不变，保留并恢复当前画布缓存；
+   * - 新启动的服务（实例 ID 变了）：先清掉上次的服务缓存，再开始本次会话；
+   * - file:// 直接打开或服务异常：不启用任何缓存，并清掉旧键。
    */
-  async function saveExport(blob, kind, name) {
-    try {
-      const online = await buildHttpMesh();
-      if (online) {
-        const buf = await blob.arrayBuffer();
-        const res = await fetch('http://127.0.0.1:' + meshPort + '/__save', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dir: kind,
-            name: name,
-            data: bytesToBase64(new Uint8Array(buf))
-          })
-        });
-        const info = await res.json();
-        if (res.ok && info && info.ok) {
-          updateSaveBadge('已连接 · 写入项目文件夹', true);
-          return { where: 'project', path: info.path };
-        }
-        throw new Error((info && info.error) || ('HTTP ' + res.status));
-      }
-    } catch (e) {
-      console.warn('写入项目文件夹失败，改用浏览器下载：', e);
-    }
-    updateSaveBadge('未连接 · 存到下载目录', false);
-    download(blob, name);
-    return { where: 'download' };
-  }
-
-  function bytesToBase64(bytes) {
-    let bin = '';
-    const CHUNK = 0x8000;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-    }
-    return btoa(bin);
-  }
-
-  /* ---------------------------------------------------------
-   * 导入 / 导出
-   * ------------------------------------------------------- */
-  async function exportJson() {
-    const snap = snapshot();
-    snap.name = nextAutoName();
-    snap.exportedAt = new Date().toISOString();
-    snap.app = 'cs2-tactics-board';
-    const name = exportFileName('json');
-    const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
-    const res = await saveExport(blob, 'tactic', name);
-    if (res.where === 'project') {
-      toast('战术已保存到 ' + res.path);
-    } else {
-      toast('战术已导出到浏览器下载目录（启动 serve.cmd 可直接存进项目文件夹）');
-    }
-  }
-
-  function importFile(ev) {
-    const file = ev.target.files && ev.target.files[0];
-    ev.target.value = '';
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
+  async function initCacheSession() {
+    let instance = null;
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
       try {
-        const snap = JSON.parse(reader.result);
-        applySnapshot(Object.assign({ selectedId: null }, snap));
-        if (snap.view) { state.view = snap.view; userZoomed = true; applyView(); }
-        state.history = [];
-        state.hIndex = -1;
-        commit();
-        toast('导入成功' + (snap.name ? '：' + snap.name : ''));
-      } catch (e) {
-        toast('导入失败：文件格式不正确');
-      }
-    };
-    reader.readAsText(file);
-  }
-
-  function download(content, filename, type) {
-    const blob = content instanceof Blob ? content : new Blob([content], { type: type || 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-  }
-
-  function stamp() {
-    const d = new Date();
-    const p = (n) => String(n).padStart(2, '0');
-    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
-           p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
-  }
-
-  /* ---------------------------------------------------------
-   * PNG 导出：把战术板重绘到 Canvas
-   * ------------------------------------------------------- */
-  function loadImage(src) {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('无法加载图片：' + src));
-      img.src = src;
-    });
-  }
-
-  /* ---------------------------------------------------------
-   * 本地 HTTP 中转（解决 file:// 下 canvas 被污染、无法导出 PNG 的问题）
-   * 页面被直接双击打开时，浏览器会以 file:// 加载本地图片，
-   * 这类图片画进 canvas 后属于“跨源污染”，toBlob 会抛异常。
-   * 这里在页面内临时起一个 127.0.0.1 的静态服务，改为经 HTTP 取图，
-   * 图片变成同源可控的 blob，canvas 即可正常导出。
-   * ------------------------------------------------------- */
-  const MESH_PORTS = [8123, 8124, 8125, 8126, 8127, 8128, 8129, 8130, 8131, 8132];
-  let meshReady = null;
-  let meshPort = 0;
-  const blobCache = new Map();
-
-  function pingServer(port) {
-    return new Promise((resolve) => {
-      if (typeof window.fetch !== 'function') { resolve(false); return; }
-      let done = false;
-      const finish = (ok) => { if (!done) { done = true; resolve(ok); } };
-      setTimeout(() => finish(false), 900);
-      fetch('http://127.0.0.1:' + port + '/index.html', { method: 'HEAD', cache: 'no-store' })
-        .then(r => finish(r.ok))
-        .catch(() => finish(false));
-    });
-  }
-
-  function buildHttpMesh() {
-    if (meshReady) return meshReady;
-    meshReady = (async () => {
-      // 页面已经跑在 http 下时无需中转
-      if (location.protocol !== 'file:') {
-        meshPort = Number(location.port) || 80;
-        return true;
-      }
-      const results = await Promise.all(MESH_PORTS.map(async (p) => ((await pingServer(p)) ? p : 0)));
-      const hit = results.find(p => p > 0);
-      if (hit) {
-        meshPort = hit;
-        return true;
-      }
-      return false;
-    })();
-    return meshReady;
-  }
-
-  /** 经本地 HTTP 服务取图并转成 blob URL，避免 canvas 污染 */
-  async function loadImageViaHttp(relPath) {
-    const key = relPath.replace(/^\.\//, '');
-    if (blobCache.has(key)) return loadImage(blobCache.get(key));
-    const res = await fetch('http://127.0.0.1:' + meshPort + '/' + key);
-    if (!res.ok) throw new Error('HTTP ' + res.status + '：' + key);
-    const url = URL.createObjectURL(await res.blob());
-    blobCache.set(key, url);
-    return loadImage(url);
-  }
-
-  /** 按需取图：优先走 HTTP 中转，失败则回退直接加载 */
-  async function loadImageSafe(relPath, preferHttp) {
-    if (preferHttp) {
-      try { return await loadImageViaHttp(relPath); }
-      catch (e) { /* 回退到直连 */ }
-    }
-    return loadImage(relPath);
-  }
-
-  async function exportPng() {
-    const btn = document.getElementById('btnExportPng');
-    btn.disabled = true;
-    const oldText = btn.textContent;
-    btn.textContent = '导出中…';
-    try {
-      const map = getMap(state.mapId);
-      const out = 1600;
-      const canvas = document.createElement('canvas');
-      canvas.width = out;
-      canvas.height = out;
-      const ctx = canvas.getContext('2d');
-      const k = out / BOARD_SIZE;
-
-      ctx.fillStyle = '#0F1216';
-      ctx.fillRect(0, 0, out, out);
-
-      // 优先走本地 HTTP 中转（serve.cmd），避免 file:// 下 canvas 被污染
-      const useHttp = await buildHttpMesh();
-      const radar = await loadImageSafe(map.img, useHttp);
-      ctx.drawImage(radar, 0, 0, out, out);
-
-      // 笔迹
-      state.drawings.forEach(d => drawToCanvas(ctx, d, k));
-
-      // 对象
-      for (const e of state.entities) {
-        if (e.kind === 'player') {
-          drawPlayerToken(ctx, e, k);
-        } else {
-          const icon = ICON_BY_TYPE[e.kind];
-          try {
-            const img = await loadImageSafe(icon.icon, useHttp);
-            const size = e.size * k;
-            ctx.save();
-            ctx.translate(e.x * k, e.y * k);
-            ctx.rotate((e.rot || 0) * Math.PI / 180);
-            ctx.drawImage(img, -size / 2, -size / 2, size, size);
-            ctx.restore();
-          } catch (err) { /* 跳过加载失败的图标 */ }
+        const res = await fetch('/__session', { cache: 'no-store' });
+        if (res.ok) {
+          const info = await res.json();
+          if (info && info.instance) instance = String(info.instance);
         }
-      }
-
-      // 水印
-      ctx.font = '600 26px Manrope, PingFang SC, Microsoft YaHei, sans-serif';
-      ctx.fillStyle = 'rgba(255,255,255,.55)';
-      ctx.textAlign = 'right';
-      ctx.fillText(map.name + ' · CS2 战术板', out - 28, out - 26);
-
-      const blob = await new Promise((resolve, reject) => {
-        try { canvas.toBlob(resolve, 'image/png'); }
-        catch (e) { reject(e); }
-      });
-      if (!blob) throw new Error('canvas 导出为空');
-      const res = await saveExport(blob, 'image', exportFileName('png'));
-      if (res.where === 'project') {
-        toast('图片已保存到 ' + res.path);
-      } else {
-        toast('图片已导出到浏览器下载目录（启动 serve.cmd 可直接存进项目文件夹）');
-      }
-    } catch (err) {
-      const msg = String(err && err.message || err);
-      if (/taint|SecurityError|污染/i.test(msg)) {
-        toast('导出被浏览器安全策略拦截：请改用 serve.cmd 启动本地服务后打开页面');
-      } else {
-        toast('导出失败：' + msg);
-      }
-    } finally {
-      btn.disabled = false;
-      btn.textContent = oldText;
+      } catch (e) { instance = null; }
     }
-  }
-
-  function drawToCanvas(ctx, d, k) {
-    ctx.save();
-    ctx.strokeStyle = d.color;
-    ctx.fillStyle = d.color;
-    ctx.lineWidth = d.width * k;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    if (d.tool === 'pen') {
-      const seg = String(d.d || '').trim().split(/\s*L\s*/);
-      if (seg.length < 2) { ctx.restore(); return; }
-      ctx.beginPath();
-      seg.forEach((s, i) => {
-        const [x, y] = s.replace(/^M/, '').split(',').map(Number);
-        if (i === 0) ctx.moveTo(x * k, y * k);
-        else ctx.lineTo(x * k, y * k);
-      });
-      ctx.stroke();
-    } else if (d.tool === 'line' || d.tool === 'arrow') {
-      ctx.beginPath();
-      ctx.moveTo(d.x1 * k, d.y1 * k);
-      ctx.lineTo(d.x2 * k, d.y2 * k);
-      ctx.stroke();
-      if (d.tool === 'arrow') {
-        const ang = Math.atan2(d.y2 - d.y1, d.x2 - d.x1);
-        const len = clamp(d.width * 3.4, 12, 40);
-        const spread = Math.PI / 7;
-        ctx.beginPath();
-        ctx.moveTo(d.x2 * k, d.y2 * k);
-        ctx.lineTo((d.x2 - len * Math.cos(ang - spread)) * k, (d.y2 - len * Math.sin(ang - spread)) * k);
-        ctx.lineTo((d.x2 - len * Math.cos(ang + spread)) * k, (d.y2 - len * Math.sin(ang + spread)) * k);
-        ctx.closePath();
-        ctx.fill();
-      }
-    } else if (d.tool === 'rect') {
-      ctx.strokeRect(Math.min(d.x1, d.x2) * k, Math.min(d.y1, d.y2) * k,
-                     Math.abs(d.x2 - d.x1) * k, Math.abs(d.y2 - d.y1) * k);
-    } else if (d.tool === 'circle') {
-      ctx.beginPath();
-      ctx.ellipse((d.x1 + d.x2) / 2 * k, (d.y1 + d.y2) / 2 * k,
-                  Math.abs(d.x2 - d.x1) / 2 * k, Math.abs(d.y2 - d.y1) / 2 * k, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    } else if (d.tool === 'text') {
-      const size = Math.max(14, d.width * 7) * k;
-      ctx.font = '700 ' + size + 'px Manrope, PingFang SC, Microsoft YaHei, sans-serif';
-      ctx.lineWidth = Math.max(2, d.width * 1.4) * k;
-      ctx.strokeStyle = 'rgba(0,0,0,.55)';
-      ctx.textBaseline = 'alphabetic';
-      ctx.strokeText(d.text || '', d.x1 * k, d.y1 * k);
-      ctx.fillStyle = d.color;
-      ctx.fillText(d.text || '', d.x1 * k, d.y1 * k);
+    if (!instance) {
+      cacheEnabled = false;
+      window.__CS2_CACHE_ACTIVE__ = false;
+      clearAppCache();
+      return;
     }
-    ctx.restore();
-  }
-
-  /** 绘制队员标记：CT 蓝底、T 黄底，圈内深色队伍文字，无朝向箭头 */
-  function drawPlayerToken(ctx, e, k) {
-    const r = (e.size / 2) * k;
-    const cx = e.x * k;
-    const cy = e.y * k;
-
-    ctx.save();
-
-    // 圆形本体：队伍色填充 + 深色描边（与页面 CSS 一致）
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fillStyle = e.color;
-    ctx.fill();
-    ctx.lineWidth = Math.max(2, 3 * k);
-    ctx.strokeStyle = '#1B2027';
-    ctx.stroke();
-
-    // 队伍文字：深色，保证在蓝/黄底上清晰
-    ctx.fillStyle = '#14171B';
-    ctx.font = '800 ' + (e.size * 0.38 * k) + 'px Manrope, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(playerLabel(e), cx, cy + 1 * k);
-
-    ctx.restore();
+    let prev = null;
+    try { prev = localStorage.getItem(CACHE_INSTANCE_KEY); } catch (e) { prev = null; }
+    if (prev !== instance) clearAppCache();
+    try { localStorage.setItem(CACHE_INSTANCE_KEY, instance); } catch (e) { /* 忽略 */ }
+    cacheInstance = instance;
+    cacheEnabled = true;
+    cacheShutdownHandled = false;
+    window.__CS2_CACHE_ACTIVE__ = true;
   }
 
   /* ---------------------------------------------------------
    * 初始化
    * ------------------------------------------------------- */
-  function init() {
+  async function init() {
+    // 先确认本地服务会话：同一会话刷新保留缓存，新会话/无服务先清旧缓存
+    await initCacheSession();
     ensureSvg();
     buildMapGrid();
     buildToolGrid();
@@ -1537,11 +1422,6 @@
       updateHistoryButtons();
     }
 
-    // 探测本地服务，用于显示导出位置
-    buildHttpMesh().then((ok) => {
-      updateSaveBadge(ok ? '已连接 · 写入项目文件夹' : '未连接 · 存到下载目录', ok);
-    });
-
     setHint('选择左侧工具开始布置战术');
     setTimeout(() => setHint(''), 4200);
 
@@ -1564,14 +1444,25 @@
       window.addEventListener('resize', () => { if (!userZoomed) fitView(); });
     }
 
-    window.addEventListener('beforeunload', persistLocal);
-    setInterval(persistLocal, 20000);
+    // 只有本地服务在线时才启用会话缓存，并监听服务关闭以清理缓存
+    if (cacheEnabled) {
+      window.addEventListener('beforeunload', persistLocal);
+      persistTimer = setInterval(persistLocal, 20000);
+      startServerWatch();
+    }
+  }
+
+  function boot() {
+    init().catch((err) => {
+      console.error('初始化失败:', err);
+      toast('初始化失败：' + (err && err.message || err));
+    });
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+    document.addEventListener('DOMContentLoaded', boot);
   } else {
-    init();
+    boot();
   }
 
   // 便于调试
@@ -1584,6 +1475,22 @@
     render: () => { renderEntities(); renderDrawings(); },
     hud: () => updateHud(),
     mapOrder: () => getMapOrder().slice(),
-    resetMapOrder: () => { resetMapOrder(); buildMapGrid(); syncMapUI(); }
+    resetMapOrder: () => { resetMapOrder(); buildMapGrid(); syncMapUI(); },
+    /** 当前地图按 2D 边界自动算出的各图标初始逻辑尺寸 */
+    iconSizes: () => {
+      const out = { player: getInitialIconSize(state.mapId, 'player') };
+      UTIL_ITEMS.forEach(i => { out[i.type] = getInitialIconSize(state.mapId, i.type); });
+      return out;
+    },
+    mapBounds: () => getMapBounds(state.mapId),
+    spawnArea: (team) => getSpawnArea(state.mapId, team),
+    teamCount: (team) => countTeamPlayers(team),
+    /** 会话缓存状态，供自测检查服务关闭后是否已清理 */
+    cache: () => ({
+      enabled: cacheEnabled,
+      instance: cacheInstance,
+      shutdownHandled: cacheShutdownHandled,
+      active: window.__CS2_CACHE_ACTIVE__ === true
+    })
   };
 })();

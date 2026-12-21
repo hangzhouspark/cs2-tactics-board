@@ -23,7 +23,7 @@
 
   --radius:       8px;
   --radius-sm:    6px;
-  --sidebar-w:    300px;
+  --sidebar-w:    360px;
   --topbar-h:     56px;
 
   --shadow-lg:    0 24px 60px rgba(0, 0, 0, .55);
@@ -86,15 +86,13 @@ button, input { font-family: inherit; }
   letter-spacing: -.02em;
 }
 
-.topbar-center,
-.topbar-right {
+.topbar-center {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
 .topbar-center { flex: 1; }
-.topbar-right  { margin-left: auto; }
 
 .sep {
   width: 1px;
@@ -180,20 +178,17 @@ button, input { font-family: inherit; }
   background: var(--bg-panel);
   border-right: 1px solid var(--line);
   transition: margin-left .2s ease;
-  scrollbar-width: thin;
-  scrollbar-color: #333A42 transparent;
+  /* 隐藏侧栏滚动条；正常窗口高度下内容可完整显示，窗口过矮时仍可用滚轮滚动 */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
 }
 
-.sidebar::-webkit-scrollbar { width: 8px; }
-.sidebar::-webkit-scrollbar-thumb {
-  background: #333A42;
-  border-radius: 4px;
-}
+.sidebar::-webkit-scrollbar { width: 0; height: 0; display: none; }
 
 .app.collapsed .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
 
 .panel {
-  padding: 11px 12px 13px;
+  padding: 9px 12px 10px;
   border-bottom: 1px solid var(--line-soft);
 }
 
@@ -219,38 +214,10 @@ button, input { font-family: inherit; }
 
 .sub-hint { color: var(--text-mute); font-weight: 500; }
 
-.tip {
-  margin: 10px 0 0;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--text-mute);
-}
-
-/* 当前地图 */
-.map-current {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  margin-bottom: 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-panel-2);
-  border: 1px solid var(--line);
-}
-
-.map-current-icon { font-size: 14px; }
-
-.map-current-name {
-  font-family: "Manrope", sans-serif;
-  font-weight: 700;
-  font-size: 13px;
-  letter-spacing: -.01em;
-}
-
 /* 地图网格 */
 .map-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
 }
 
@@ -484,42 +451,6 @@ button, input { font-family: inherit; }
 
 .entity-item.util img  { filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .6)); }
 
-/* 导出位置 */
-.save-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.save-badge {
-  padding: 3px 9px;
-  border-radius: 20px;
-  border: 1px solid var(--line);
-  background: var(--bg-panel-2);
-  color: var(--text-mute);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.save-badge.ok {
-  border-color: rgba(79, 209, 165, .45);
-  background: rgba(79, 209, 165, .12);
-  color: #6FE3BC;
-}
-
-.save-badge.warn {
-  border-color: rgba(227, 208, 133, .38);
-  background: rgba(227, 208, 133, .1);
-  color: var(--accent);
-}
-
-.save-path {
-  font-family: "SFMono-Regular", Consolas, monospace;
-  font-size: 11px;
-  color: var(--text-mute);
-}
-
 /* ============================ 画布 ============================ */
 .stage {
   position: relative;
@@ -611,7 +542,7 @@ button, input { font-family: inherit; }
 .draw-node   { pointer-events: none; }
 .draw-node.dim { opacity: .22; }
 
-/* 战术对象 */
+/* 队员 / 道具对象 */
 .entity {
   position: absolute;
   transform-origin: 50% 50%;
@@ -682,11 +613,11 @@ button, input { font-family: inherit; }
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  border: 3px solid #1B2027;
+  border: 2px solid #1B2027;
   background: var(--team, #6C757E);
   color: #14171B;
   font-family: "Manrope", sans-serif;
-  font-size: calc(var(--tok, 46px) * 0.38);
+  font-size: calc(var(--tok, 46px) * 0.44);
   font-weight: 800;
   letter-spacing: -.02em;
   line-height: 1;
@@ -782,69 +713,6 @@ button, input { font-family: inherit; }
 .context-menu button.danger:hover { background: rgba(224, 82, 82, .16); color: #FF8A8A; }
 .context-menu button[hidden] { display: none; }
 
-/* ============================ 弹窗 ============================ */
-.modal-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(8, 10, 13, .72);
-  backdrop-filter: blur(3px);
-}
-
-.modal-mask[hidden] { display: none; }
-
-.modal {
-  width: 100%;
-  max-width: 520px;
-  max-height: 82vh;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--bg-panel);
-  box-shadow: var(--shadow-lg);
-  overflow: hidden;
-}
-
-.modal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--line);
-}
-
-.modal-head h2 {
-  margin: 0;
-  font-family: "Manrope", sans-serif;
-  font-size: 15px;
-  font-weight: 800;
-}
-
-.modal-body {
-  padding: 16px;
-  overflow-y: auto;
-  color: var(--text-dim);
-  font-size: 13px;
-  line-height: 1.75;
-}
-
-.modal-body h3 {
-  margin: 0 0 6px;
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.modal-body h3:not(:first-child) { margin-top: 18px; }
-.modal-body ol { margin: 0; padding-left: 20px; }
-.modal-body li { margin-bottom: 5px; }
-.modal-body p  { margin: 0 0 8px; }
-
 /* ============================ 提示条 ============================ */
 .toast {
   position: fixed;
@@ -871,7 +739,7 @@ button, input { font-family: inherit; }
   .brand-name { display: none; }
   .brand { min-width: auto; }
   .topbar { gap: 8px; }
-  .topbar-center .sep, .topbar-right .sep { display: none; }
+  .topbar-center .sep { display: none; }
   .text-btn { padding: 0 10px; font-size: 12px; }
   .entity-grid { grid-template-columns: repeat(5, 1fr); }
 }
@@ -887,5 +755,4 @@ button, input { font-family: inherit; }
   }
   .app:not(.collapsed) .sidebar { margin-left: 0; }
   .app.collapsed .sidebar { margin-left: calc(-1 * var(--sidebar-w)); }
-  #btnExportJson, #btnSaveLocal { display: none; }
 }
